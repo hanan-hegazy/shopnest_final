@@ -1,65 +1,132 @@
-const express = require('express');
+const express = require("express");
 const router = express.Router();
-const db = require('../db');
-const { authenticate, requireAdmin } = require('../middleware/auth');
+const db = require("../db");
+const { authenticate, requireAdmin } = require("../middleware/auth");
 
 router.use(authenticate);
 
 // ---------- PLACE ORDER (checkout) ----------
-router.post('/checkout', (req, res) => {
+router.post("/checkout", (req, res) => {
   const { address } = req.body;
 
   const cartItems = db
     .prepare(
       `SELECT cart_items.*, products.price, products.stock, products.name
        FROM cart_items JOIN products ON cart_items.product_id = products.id
-       WHERE cart_items.user_id = ?`
+       WHERE cart_items.user_id = ?`,
     )
     .all(req.user.id);
 
   if (cartItems.length === 0) {
-    return res.status(400).json({ error: 'Your cart is empty.' });
+    return res.status(400).json({ error: "Your cart is empty." });
   }
 
   // check stock
   for (const item of cartItems) {
     if (item.quantity > item.stock) {
-      return res.status(400).json({ error: `Not enough stock for ${item.name}.` });
+      return res
+        .status(400)
+        .json({ error: `Not enough stock for ${item.name}.` });
     }
   }
 
-  const total = cartItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
+  const total = cartItems.reduce(
+    (sum, item) => sum + item.price * item.quantity,
+    0,
+  );
 
   const placeOrder = db.transaction(() => {
     const orderInfo = db
-      .prepare('INSERT INTO orders (user_id, total, address, status) VALUES (?, ?, ?, ?)')
-      .run(req.user.id, total, address || '', 'placed');
+      .prepare(
+        "INSERT INTO orders (user_id, total, address, status) VALUES (?, ?, ?, ?)",
+      )
+      .run(req.user.id, total, address || "", "placed");
 
     const orderId = orderInfo.lastInsertRowid;
 
     const insertOrderItem = db.prepare(
-      'INSERT INTO order_items (order_id, product_id, quantity, price) VALUES (?, ?, ?, ?)'
+      "INSERT INTO order_items (order_id, product_id, product_name, quantity, price) VALUES (?, ?, ?, ?, ?)",
     );
-    const updateStock = db.prepare('UPDATE products SET stock = stock - ? WHERE id = ?');
+    const updateStock = db.prepare(
+      "UPDATE products SET stock = stock - ? WHERE id = ?",
+    );
 
     for (const item of cartItems) {
-      insertOrderItem.run(orderId, item.product_id, item.quantity, item.price);
+      insertOrderItem.run(
+        orderId,
+        item.product_id,
+        item.name,
+        item.quantity,
+        item.price,
+      );
       updateStock.run(item.quantity, item.product_id);
     }
 
-    db.prepare('DELETE FROM cart_items WHERE user_id = ?').run(req.user.id);
+    db.prepare("DELETE FROM cart_items WHERE user_id = ?").run(req.user.id);
 
     return orderId;
   });
 
   const orderId = placeOrder();
-  res.status(201).json({ message: 'Order placed successfully!', order_id: orderId, total });
+  res
+    .status(201)
+    .json({ message: "Order placed successfully!", order_id: orderId, total });
+});
+
+// ---------- BUY NOW (single product, does not touch the cart) ----------
+router.post("/buy-now", (req, res) => {
+  const { product_id } = req.body;
+  const quantity =
+    req.body.quantity && req.body.quantity > 0 ? req.body.quantity : 1;
+
+  const product = db
+    .prepare("SELECT * FROM products WHERE id = ?")
+    .get(product_id);
+  if (!product) return res.status(404).json({ error: "Product not found." });
+  if (quantity > product.stock) {
+    return res
+      .status(400)
+      .json({ error: `Not enough stock for ${product.name}.` });
+  }
+
+  const total = product.price * quantity;
+
+  const placeOrder = db.transaction(() => {
+    const orderInfo = db
+      .prepare(
+        "INSERT INTO orders (user_id, total, address, status) VALUES (?, ?, ?, ?)",
+      )
+      .run(req.user.id, total, req.body.address || "", "placed");
+
+    const orderId = orderInfo.lastInsertRowid;
+
+    db.prepare(
+      "INSERT INTO order_items (order_id, product_id, product_name, quantity, price) VALUES (?, ?, ?, ?, ?)",
+    ).run(orderId, product.id, product.name, quantity, product.price);
+
+    db.prepare("UPDATE products SET stock = stock - ? WHERE id = ?").run(
+      quantity,
+      product.id,
+    );
+
+    return orderId;
+  });
+
+  const orderId = placeOrder();
+  res
+    .status(201)
+    .json({
+      message: "Order placed successfully!",
+      id: orderId,
+      order_id: orderId,
+      total,
+    });
 });
 
 // ---------- GET my orders ----------
-router.get('/my-orders', (req, res) => {
+router.get("/my-orders", (req, res) => {
   const orders = db
-    .prepare('SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC')
+    .prepare("SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC")
     .all(req.user.id);
 
   const ordersWithItems = orders.map((order) => {
@@ -67,7 +134,7 @@ router.get('/my-orders', (req, res) => {
       .prepare(
         `SELECT order_items.*, products.name, products.image
          FROM order_items JOIN products ON order_items.product_id = products.id
-         WHERE order_id = ?`
+         WHERE order_id = ?`,
       )
       .all(order.id);
     return { ...order, items };
@@ -77,25 +144,30 @@ router.get('/my-orders', (req, res) => {
 });
 
 // ---------- GET all orders (admin only) ----------
-router.get('/all', requireAdmin, (req, res) => {
+router.get("/all", requireAdmin, (req, res) => {
   const orders = db
     .prepare(
       `SELECT orders.*, users.name as customer_name, users.email as customer_email
        FROM orders JOIN users ON orders.user_id = users.id
-       ORDER BY orders.created_at DESC`
+       ORDER BY orders.created_at DESC`,
     )
     .all();
   res.json(orders);
 });
 
 // ---------- UPDATE order status (admin only) ----------
-router.put('/:id/status', requireAdmin, (req, res) => {
+router.put("/:id/status", requireAdmin, (req, res) => {
   const { status } = req.body;
-  const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(req.params.id);
-  if (!order) return res.status(404).json({ error: 'Order not found.' });
+  const order = db
+    .prepare("SELECT * FROM orders WHERE id = ?")
+    .get(req.params.id);
+  if (!order) return res.status(404).json({ error: "Order not found." });
 
-  db.prepare('UPDATE orders SET status = ? WHERE id = ?').run(status, req.params.id);
-  res.json({ message: 'Order status updated.' });
+  db.prepare("UPDATE orders SET status = ? WHERE id = ?").run(
+    status,
+    req.params.id,
+  );
+  res.json({ message: "Order status updated." });
 });
 
 module.exports = router;
