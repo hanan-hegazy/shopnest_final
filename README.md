@@ -110,3 +110,4 @@ on first run — no manual DB setup required.
   Working on product page branch
   Project Name: ShopNest
   Testing VS Code Git
+  Buy Now endpoint documentation.
